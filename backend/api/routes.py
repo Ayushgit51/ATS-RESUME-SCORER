@@ -1,0 +1,385 @@
+import logging
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+
+try:
+    from backend.api.auth import get_current_user
+    from backend.models.schemas import AnalysisResponse, ComponentScores, JDComparison, SkillValidationDetails
+    from backend.utils.file_utils import (
+        get_default_grammar_results,
+        get_default_location_results,
+        get_default_skill_validation_results,
+    )
+except ModuleNotFoundError:
+    from api.auth import get_current_user
+    from models.schemas import AnalysisResponse, ComponentScores, JDComparison, SkillValidationDetails
+    from utils.file_utils import (
+        get_default_grammar_results,
+        get_default_location_results,
+        get_default_skill_validation_results,
+    )
+
+logger = logging.getLogger('ats_resume_scorer')
+
+router = APIRouter(tags=['Analysis'])
+
+@router.get('/')
+async def root() -> dict:
+    return {
+        'status': 'ok',
+        'message': 'ATS Resume Scorer API is running',
+        'docs': '/docs',
+    }
+
+def _clean(text: str) -> str:
+    for prefix in ('✅', '🌟', '❌', '⚠️', '📝', '🔴', '🟡', '🟢', '🟠', '👍'):
+        text = text.lstrip(prefix)
+    return text.strip()
+
+@router.post('/analyze-resume', response_model=AnalysisResponse)
+async def analyze_resume(
+    request: Request,
+    resume: UploadFile = File(..., description='Resume file — PDF or DOCX, max 5 MB'),
+    job_description: str = Form('', description='Job description text (optional)'),
+    user_id: str = Depends(get_current_user),
+):
+    warnings: List[str] = []
+
+    nlp = getattr(request.app.state, 'nlp', None)
+    embedder = getattr(request.app.state, 'embedder', None)
+    if nlp is None or embedder is None:
+        raise HTTPException(
+            status_code=503,
+            detail='NLP models are not loaded yet. Please try again after startup completes.',
+        )
+
+    try:
+        file_bytes = await resume.read()
+        filename   = resume.filename or 'resume'
+
+        try:
+            from backend.services.resume_parser import (
+                FileParsingError,
+                FileValidationError,
+                parse_resume_file,
+            )
+        except ModuleNotFoundError:
+            from services.resume_parser import (
+                FileParsingError,
+                FileValidationError,
+                parse_resume_file,
+            )
+
+        resume_text, _metadata = parse_resume_file(file_bytes, filename)
+        logger.info(f"Parsed '{filename}': {len(resume_text)} chars extracted")
+
+    except Exception as exc:
+        logger.error(f'File parsing failed: {exc}')
+        raise HTTPException(
+            status_code=422,
+            detail=f'Could not read or parse the resume: {exc}',
+        )
+
+    #Full Analysis Pipeline 
+    try:
+        try:
+            from backend.services.resume_analyzer import analyze_full_resume
+        except ModuleNotFoundError:
+            from services.resume_analyzer import analyze_full_resume
+        
+        result = analyze_full_resume(
+            resume_text=resume_text,
+            nlp=nlp,
+            embedder=embedder,
+            job_description=job_description
+        )
+    except Exception as exc:
+        logger.error(f'Full analysis pipeline failed: {exc}')
+        raise HTTPException(status_code=500, detail=f'Analysis pipeline failed: {exc}')
+
+    try:
+        from backend.models.schemas import ComponentScores
+    except ModuleNotFoundError:
+        from models.schemas import ComponentScores
+
+    #Extract jd_comparison details
+    jd_comparison_result = None
+    if result.get('jd_comparison'):
+        jd_comparison_result = JDComparison(
+            match_percentage=round(float(result['jd_comparison'].get('match_percentage', 0.0)), 1),
+            semantic_similarity=round(float(result['jd_comparison'].get('semantic_similarity', 0.0)), 3),
+            matched_keywords=result['jd_comparison'].get('matched_keywords', [])[:20],
+            missing_keywords=result['jd_comparison'].get('missing_keywords', [])[:15],
+            skills_gap=result['jd_comparison'].get('skills_gap', [])[:10],
+        )
+
+    # Convert detailed_feedback objects from prediction into what schema expects
+    detailed_fb = result.get('detailed_feedback', [])
+    
+
+    svd_raw = result.get('skill_validation_details') or {}
+    skill_val_details = SkillValidationDetails(
+        validated       = svd_raw.get('validated', []),
+        unvalidated     = svd_raw.get('unvalidated', []),
+        total           = svd_raw.get('total', 0),
+        validated_count = svd_raw.get('validated_count', 0),
+        validation_pct  = svd_raw.get('validation_pct', 0.0),
+    )
+
+    response = AnalysisResponse(
+        ATS_score=result['ats_score'],
+        component_scores=ComponentScores(**result['component_scores']),
+        issues_summary=result['issues_summary'],
+        detailed_feedback=detailed_fb,
+        jd_match_analysis=jd_comparison_result,
+        skill_validation_details=skill_val_details,
+
+        # Retro-compatibility fields
+        ats_score=result['ats_score'],
+        keyword_match=jd_comparison_result.match_percentage if jd_comparison_result else 0.0,
+        missing_keywords=result.get('missing_keywords', []),
+        matched_keywords=result.get('matched_keywords', []),
+        skills=list(result.get('skills', [])[:20]),
+        jd_comparison=jd_comparison_result,
+        interpretation=result.get('interpretation', '')
+    )
+
+
+    try:
+        try:
+            from backend.database.supabase_db import save_analysis
+        except ModuleNotFoundError:
+            from database.supabase_db import save_analysis
+        await save_analysis(
+            user_id,
+            filename,
+            result,
+            request.headers.get('Authorization', '').removeprefix('Bearer ').strip() or None,
+        )
+    except Exception as exc:
+        logger.warning(f'History save failed (non-blocking): {exc}')
+
+    return response
+
+@router.get('/health')
+async def health_check(request: Request):
+    """Health check — confirms models are loaded and the API is ready."""
+    return {
+        'status':          'healthy',
+        'nlp_loaded':      getattr(request.app.state, 'nlp', None) is not None,
+        'spacy_model':     getattr(request.app.state, 'spacy_model', 'unknown'),
+        'embedder_loaded': getattr(request.app.state, 'embedder', None) is not None,
+    }
+
+@router.get('/history')
+async def get_history(
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    """Return the signed-in user's past analyses (identity comes from the JWT)."""
+    from database.supabase_db import get_user_history
+    try:
+        access_token = request.headers.get('Authorization', '').removeprefix('Bearer ').strip() or None
+        return await get_user_history(user_id, access_token)
+    except Exception as exc:
+        logger.error(f'History fetch failed: {exc}')
+        raise HTTPException(status_code=500, detail=f'Could not load history: {exc}')
+
+
+@router.delete('/history/{analysis_id}')
+async def delete_history_entry(
+    analysis_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    """Delete one analysis from the signed-in user's history."""
+    try:
+        from backend.database.supabase_db import delete_analysis
+    except ModuleNotFoundError:
+        from database.supabase_db import delete_analysis
+    try:
+        access_token = request.headers.get('Authorization', '').removeprefix('Bearer ').strip() or None
+        success = await delete_analysis(analysis_id, user_id, access_token)
+        if not success:
+            raise HTTPException(status_code=404, detail='Analysis not found or not owned by this user.')
+        return {'status': 'deleted', 'id': analysis_id}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(f'History delete failed: {exc}')
+        raise HTTPException(status_code=500, detail=f'Could not delete: {exc}')
+    
+
+@router.post('/generate-pdf')
+async def generate_pdf(
+    data: AnalysisResponse,
+    user_id: str = Depends(get_current_user),
+):
+    try:
+        from services.report_generator import generate_html_reports
+    except ModuleNotFoundError:
+        from backend.services.report_generator import generate_html_reports
+
+    try:
+        # Importing pdf_export may raise ImportError or OSError if WeasyPrint
+        # or its system dependencies are missing. If that happens, we'll
+        # fall back to returning an HTML report so the user can still download
+        # a usable report without PDFs.
+        from services.pdf_export import generate_combined_pdf
+    except Exception as exc:
+        # Try a pure-Python PDF fallback using xhtml2pdf before giving up.
+        try:
+            import io
+            from xhtml2pdf import pisa
+            html_docs = generate_html_reports(data.model_dump())
+            # Combine HTML parts into a single page for conversion
+            combined = '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+            for name, html in html_docs.items():
+                combined += f'<section><h2>{name}</h2>' + html + '</section><hr/>'
+            combined += '</body></html>'
+
+            pdf_io = io.BytesIO()
+            pisa_status = pisa.CreatePDF(src=combined, dest=pdf_io)
+            if getattr(pisa_status, 'err', 1):
+                raise Exception('xhtml2pdf failed to render PDF')
+
+            pdf_bytes = pdf_io.getvalue()
+            from fastapi.responses import Response
+            return Response(
+                content=pdf_bytes,
+                media_type='application/pdf',
+                headers={
+                    'Content-Disposition': 'attachment; filename=ats_report.pdf'
+                }
+            )
+        except Exception:
+            # Generate HTML docs and return them as a downloadable .html file
+            try:
+                html_docs = generate_html_reports(data.model_dump())
+                # Combine HTML parts into a single page for download
+                combined = '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+                for name, html in html_docs.items():
+                    combined += f'<section><h2>{name}</h2>' + html + '</section><hr/>'
+                combined += '</body></html>'
+                from fastapi.responses import Response
+                return Response(
+                    content=combined,
+                    media_type='text/html',
+                    headers={
+                        'Content-Disposition': 'attachment; filename=ats_report.html'
+                    }
+                )
+            except Exception as e_html:
+                # If even HTML generation fails, surface the original import error
+                raise HTTPException(
+                    status_code=501,
+                    detail=(
+                        "PDF generation is unavailable and HTML fallback failed. "
+                        "Install WeasyPrint and required system libraries (see https://weasyprint.org/docs/install/). "
+                        "Import error: " + str(exc) + "; HTML error: " + str(e_html)
+                    ),
+                )
+    from fastapi.responses import Response
+
+    try:
+        html_docs = generate_html_reports(data.model_dump())
+        try:
+            pdf_bytes = generate_combined_pdf(html_docs)
+        except Exception:
+            # WeasyPrint failed at runtime; attempt xhtml2pdf fallback
+            import io
+            try:
+                from xhtml2pdf import pisa
+            except Exception as xerr_import:
+                raise HTTPException(
+                    status_code=501,
+                    detail=(
+                        "PDF generation failed (WeasyPrint unavailable or errored), "
+                        "and xhtml2pdf is not available: " + str(xerr_import)
+                    ),
+                ) from xerr_import
+
+            combined = '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+            for name, html in html_docs.items():
+                combined += f'<section><h2>{name}</h2>' + html + '</section><hr/>'
+            combined += '</body></html>'
+
+            pdf_io = io.BytesIO()
+            pisa_status = pisa.CreatePDF(src=combined, dest=pdf_io)
+            if getattr(pisa_status, 'err', 1):
+                raise HTTPException(
+                    status_code=501,
+                    detail="xhtml2pdf failed to render PDF",
+                )
+            pdf_bytes = pdf_io.getvalue()
+
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": "attachment; filename=ats_report.pdf"
+            }
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f'Failed to generate PDF: {e}')
+        raise HTTPException(status_code=500, detail=f"Failed to generate PDF: {e}")
+    
+
+@router.get('/history/{analysis_id}/pdf')
+async def generate_history_pdf(
+    analysis_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    try:
+        from backend.database.supabase_db import get_user_history
+        from backend.services.report_generator import generate_html_reports
+        from backend.services.pdf_export import generate_combined_pdf
+    except ModuleNotFoundError:
+        from database.supabase_db import get_user_history
+        from services.report_generator import generate_html_reports
+        from services.pdf_export import generate_combined_pdf
+    from fastapi.responses import Response
+
+    access_token = request.headers.get('Authorization', '').removeprefix('Bearer ').strip() or None
+    history = await get_user_history(user_id, access_token)
+    analysis_data = next((item["analysis_result"] for item in history if item["id"] == analysis_id), None)
+
+    if not analysis_data:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+
+    try:
+        html_docs = generate_html_reports(analysis_data)
+        try:
+            pdf_bytes = generate_combined_pdf(html_docs)
+        except Exception:
+            try:
+                import io
+                from xhtml2pdf import pisa
+                combined = '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+                for name, html in html_docs.items():
+                    combined += f'<section><h2>{name}</h2>' + html + '</section><hr/>'
+                combined += '</body></html>'
+
+                pdf_io = io.BytesIO()
+                pisa_status = pisa.CreatePDF(src=combined, dest=pdf_io)
+                if getattr(pisa_status, 'err', 1):
+                    raise Exception('xhtml2pdf failed to render PDF')
+                pdf_bytes = pdf_io.getvalue()
+            except Exception as xerr:
+                logger.error(f'Failed to generate PDF for history (fallbacks failed): {xerr}')
+                raise HTTPException(status_code=500, detail=f"Failed to generate PDF: {xerr}")
+
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename=ats_report_{analysis_id}.pdf"
+            }
+        )
+    except Exception as e:
+        logger.error(f'Failed to generate PDF for history: {e}')
+        raise HTTPException(status_code=500, detail=f"Failed to generate PDF: {e}")

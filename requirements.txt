@@ -1,0 +1,5 @@
+# Install all dependencies for the ATS Resume Scorer project:
+#     python -m pip install -r requirements.txt
+
+-r backend/requirements.txt
+-r frontend/requirements.txt

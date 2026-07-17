@@ -1,0 +1,43 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.python-version
+
+# Test, type-checking, and build output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Environment variables and application secrets
+.env
+.env.*
+!.env.example
+frontend/.streamlit/secrets.toml
+
+# Streamlit, logs, and generated reports
+.streamlit/
+backend/logs/
+*.log
+*.pdf
+
+# Model and package caches
+.cache/
+.huggingface/
+
+# IDE and operating-system files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
